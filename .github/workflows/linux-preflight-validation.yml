@@ -1,0 +1,642 @@
+name: Linux Preflight Validation
+
+# Manual validation only. Never test repository content from this workflow's own
+# ref: the Stage 3.D source and fixture overlay are pinned below.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+# The source under test is immutable. Duplicate manual triggers should not race,
+# and a queued trigger must never cancel a run that is still producing evidence.
+concurrency:
+  group: linux-preflight-validation
+  cancel-in-progress: false
+
+env:
+  STAGE3D_COMMIT: c97035c0189e13345e853a11bc4034eee0be8cda
+  STAGE3D_TREE: aad3ed62d17906311e17bcf80f955906ce40445d
+  FIXTURE_OVERLAY_COMMIT: e4c43c6d5fab086dad8623bc576841f7050c50f1
+  FIXTURE_OVERLAY_TREE: d71b7adcf93da15d4d5430b503579edbe498b151
+  PROVIDER_FIXTURE_SHA256: 6f4b0408019e46a242d516b3394c66d784f33363d7c74f34b1b1f0e80968011d
+  PROVIDER_FIXTURE_TEST_SHA256: 1b7c65e4e18b9f29b39bc5b146f7ac80314be3985c0cf71c8772c24bfb475768
+  SOURCE: ${{ github.workspace }}/source
+  FIXTURE_OVERLAY: ${{ github.workspace }}/fixture-overlay
+  PYTHONPATH: backend
+  PYTHONUTF8: 1
+  PYTHONIOENCODING: utf-8
+  PYTHONDONTWRITEBYTECODE: 1
+  OPENAI_API_KEY: ""
+  PARALLEL_API_KEY: ""
+  REALITYCHECK_ENV: local
+  VIDEO_INGEST_ENABLED: "false"
+  VIDEO_ALLOW_TIER_B: "false"
+
+jobs:
+  stage3d-linux-validation:
+    name: Stage 3.D Ubuntu 24.04 validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # runner.temp is not available in workflow-level or job-level env. These
+      # runner-local paths come from RUNNER_TEMP and are exported to later steps.
+      - name: Configure runner-local paths
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP:-}"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          printf 'EVIDENCE=%s\n' "$RUNNER_TEMP/evidence" >> "$GITHUB_ENV"
+          printf 'VENV=%s\n' "$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          printf 'PY=%s\n' "$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Initialize validation classifications
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          for classification in \
+            01-environment-base \
+            01-bubblewrap \
+            01-environment-preflight \
+            02-stage3d-focused \
+            03-stage3a-3d \
+            04-backend-full \
+            05-c2pa-tsa \
+            05-tsa-focused \
+            06-provider-fixtures \
+            07-frontend-contract; do
+            printf 'PENDING\n' > "$EVIDENCE/$classification.status"
+          done
+
+      # Pinned commit for actions/checkout v7.0.1.
+      # Official release verified through GitHub Releases and refs/tags APIs on
+      # 2026-12-01: https://github.com/actions/checkout/releases/tag/v7.0.1
+      - name: Check out exact Stage 3.D source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: yakubazra-design/azra-yakub
+          ref: ${{ env.STAGE3D_COMMIT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify Stage 3.D commit and tree
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf 'stage3d_commit=%s\n' "$commit" > "$EVIDENCE/01-stage3d-identity.txt"
+          printf 'stage3d_tree=%s\n' "$tree" >> "$EVIDENCE/01-stage3d-identity.txt"
+          test "$commit" = "$STAGE3D_COMMIT"
+          test "$tree" = "$STAGE3D_TREE"
+
+      # Pinned commit for actions/checkout v7.0.1. This second checkout is the
+      # separately published fixture overlay, not the source under test.
+      - name: Check out pinned fixture overlay
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: yakubazra-design/azra-yakub
+          ref: ${{ env.FIXTURE_OVERLAY_COMMIT }}
+          path: fixture-overlay
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The overlay checkout is shallow, so its parent commit is absent and a
+      # parent-relative changeset check cannot resolve. The pinned tree hash binds the
+      # whole overlay content and resolves at any clone depth.
+      - name: Verify pinned fixture overlay commit and tree
+        working-directory: ${{ env.FIXTURE_OVERLAY }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          printf 'overlay_commit=%s\noverlay_tree=%s\n' "$commit" "$tree" \
+            > "$EVIDENCE/01-fixture-overlay-identity.txt"
+          if [ "$commit" != "$FIXTURE_OVERLAY_COMMIT" ]; then
+            printf 'Fixture overlay commit mismatch: expected=%s actual=%s\n' \
+              "$FIXTURE_OVERLAY_COMMIT" "$commit" >&2
+            exit 1
+          fi
+          if [ "$tree" != "$FIXTURE_OVERLAY_TREE" ]; then
+            printf 'Fixture overlay tree mismatch: expected=%s actual=%s\n' \
+              "$FIXTURE_OVERLAY_TREE" "$tree" >&2
+            exit 1
+          fi
+          for fixture_path in backend/tests/provider_fixtures.py \
+            backend/tests/test_provider_fixtures.py; do
+            entry="$(git ls-tree -r HEAD -- "$fixture_path")"
+            entry_mode="${entry%% *}"
+            entry_rest="${entry#* }"
+            entry_type="${entry_rest%% *}"
+            if [ "$entry_mode" != "100644" ] || [ "$entry_type" != "blob" ]; then
+              printf 'Fixture overlay entry for %s is mode=%s type=%s, expected 100644 blob\n' \
+                "$fixture_path" "${entry_mode:-absent}" "${entry_type:-absent}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Copy only the two authorized fixture files
+        run: |
+          set -euo pipefail
+          test -f "$FIXTURE_OVERLAY/backend/tests/provider_fixtures.py"
+          test -f "$FIXTURE_OVERLAY/backend/tests/test_provider_fixtures.py"
+          cp "$FIXTURE_OVERLAY/backend/tests/provider_fixtures.py" \
+            "$SOURCE/backend/tests/provider_fixtures.py"
+          cp "$FIXTURE_OVERLAY/backend/tests/test_provider_fixtures.py" \
+            "$SOURCE/backend/tests/test_provider_fixtures.py"
+
+      - name: Verify copied fixture hashes and source-only additions
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n%s  %s\n' \
+            "$PROVIDER_FIXTURE_SHA256" \
+            "backend/tests/provider_fixtures.py" \
+            "$PROVIDER_FIXTURE_TEST_SHA256" \
+            "backend/tests/test_provider_fixtures.py" \
+            > "$RUNNER_TEMP/authorized-fixtures.sha256"
+          sha256sum -c "$RUNNER_TEMP/authorized-fixtures.sha256" \
+            2>&1 | tee "$EVIDENCE/01-fixture-hash-verification.txt"
+          git rev-parse HEAD | grep -Fxq "$STAGE3D_COMMIT"
+          git rev-parse 'HEAD^{tree}' | grep -Fxq "$STAGE3D_TREE"
+          git diff --quiet
+          git diff --cached --quiet
+          expected_status="$(printf '%s\n' \
+            "?? backend/tests/provider_fixtures.py" \
+            "?? backend/tests/test_provider_fixtures.py" | LC_ALL=C sort)"
+          actual_status="$(git status --porcelain | LC_ALL=C sort)"
+          test "$actual_status" = "$expected_status"
+
+      - name: Scan for prohibited local state files
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          found="$(find . -type f \( \
+            -name '.env' -o -name '*.db' -o -name '*.sqlite' -o \
+            -name '*.sqlite3' -o -name '*-wal' -o -name '*-shm' \) -print)"
+          test -z "$found"
+          printf 'prohibited_state_files=none\n' \
+            > "$EVIDENCE/01-sensitive-file-scan.txt"
+
+      - name: Confirm empty provider credential slots without printing values
+        run: |
+          set -euo pipefail
+          test -z "${OPENAI_API_KEY:-}"
+          test -z "${PARALLEL_API_KEY:-}"
+          printf 'provider_credentials=empty\n' \
+            > "$EVIDENCE/01-provider-credentials.txt"
+
+      - name: Install only Ubuntu validation prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap \
+            ffmpeg \
+            openssl
+          test -x /usr/bin/bwrap
+          test -x /usr/bin/ffmpeg
+          test -x /usr/bin/ffprobe
+          openssl version -a > "$EVIDENCE/01-openssl-version.txt"
+
+      # Pinned commit for actions/setup-python v7.1.0.
+      # Official release verified through GitHub Releases and refs/tags APIs on
+      # 2026-12-01: https://github.com/actions/setup-python/releases/tag/v7.1.0
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      # Pinned commit for actions/setup-node v7.1.0.
+      # Official release verified through GitHub Releases and refs/tags APIs on
+      # 2026-12-01: https://github.com/actions/setup-node/releases/tag/v7.1.0
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24"
+
+      - name: Install Python dependencies in an isolated virtual environment
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$VENV"
+          "$PY" -m pip install -r backend/requirements.txt
+          "$PY" -m pip check
+          "$PY" -m pip freeze > "$EVIDENCE/01-pip-freeze.txt"
+
+      - name: Group 1 — environment and dependency preflight
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          {
+            uname -srmo
+            cat /etc/os-release
+            command -v python3
+            command -v node
+            command -v npm
+            command -v openssl
+            command -v ffmpeg
+            command -v ffprobe
+            command -v bwrap
+            python3 --version
+            node --version
+            npm --version
+            openssl version -a
+            /usr/bin/ffmpeg -version
+            /usr/bin/ffprobe -version
+            /usr/bin/bwrap --version
+            "$PY" -m pip --version
+            "$PY" -m pip check
+          } > "$EVIDENCE/01-environment.txt" 2>&1
+
+      - name: Group 1 — Linux platform and C2PA resource preflight
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/platform-preflight.py" <<'PY'
+          import importlib.metadata
+          import os
+          import resource
+          import tempfile
+
+          import c2pa
+          import fastapi
+          import httpx
+          import pydantic_settings
+          import pytest
+
+          assert importlib.metadata.version("c2pa-python") == "0.39.0"
+          assert hasattr(os, "O_NOFOLLOW"), "os.O_NOFOLLOW is unavailable"
+          assert hasattr(resource, "RLIMIT_AS"), "resource.RLIMIT_AS is unavailable"
+
+          with tempfile.TemporaryDirectory() as directory:
+              descriptor = os.open(directory, os.O_RDONLY)
+              try:
+                  os.fsync(descriptor)
+              finally:
+                  os.close(descriptor)
+
+          from app.c2pa_reader import _constrain_child_resources
+          assert _constrain_child_resources(), "RLIMIT_AS could not be applied"
+
+          print("python:", os.sys.version)
+          print("c2pa-python:", importlib.metadata.version("c2pa-python"))
+          print("fastapi:", fastapi.__version__)
+          print("httpx:", httpx.__version__)
+          print("pydantic-settings:", importlib.metadata.version("pydantic-settings"))
+          print("pytest:", pytest.__version__)
+          PY
+          "$PY" "$RUNNER_TEMP/platform-preflight.py" \
+            > "$EVIDENCE/01-platform.txt" 2>&1
+
+      - name: Group 1 — FFmpeg libx264 and OpenSSL TSA preflight
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          /usr/bin/ffmpeg -hide_banner -loglevel error \
+            -f lavfi -i color=c=black:s=16x16:d=0.1 \
+            -c:v libx264 -f null - \
+            > "$EVIDENCE/01-ffmpeg-libx264.txt" 2>&1
+          openssl ts -help > /dev/null 2>&1
+          printf 'openssl_ts_supported=true\n' \
+            > "$EVIDENCE/01-openssl-ts.txt"
+
+      - name: Record Group 1 base environment result
+        id: base
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          printf 'PASS\n' > "$EVIDENCE/01-environment-base.status"
+          printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Group 1 — fail-closed Bubblewrap namespace self-test
+        id: bwrap
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          cat > "$RUNNER_TEMP/bwrap-preflight.py" <<'PY'
+          import traceback
+
+          try:
+              from app.video_probe import (
+                  ensure_boot_self_test,
+                  reset_boot_self_test_for_tests,
+              )
+              reset_boot_self_test_for_tests()
+              ready, detail = ensure_boot_self_test()
+          except Exception:
+              traceback.print_exc()
+              raise SystemExit(1)
+
+          print(f"bubblewrap_ready: {bool(ready)}")
+          print(f"bubblewrap_detail: {detail}")
+          raise SystemExit(0 if ready else 3)
+          PY
+          set +e
+          "$PY" "$RUNNER_TEMP/bwrap-preflight.py" \
+            2>&1 | tee "$EVIDENCE/01-bubblewrap-self-test.txt"
+          preflight_rc=${PIPESTATUS[0]}
+          set -e
+          case "$preflight_rc" in
+            0)
+              ready=true
+              bubblewrap_status=PASS
+              ;;
+            3)
+              ready=false
+              bubblewrap_status=BLOCKED
+              ;;
+            *)
+              ready=false
+              bubblewrap_status=ERROR
+              ;;
+          esac
+          printf 'bubblewrap_preflight_rc=%s\n' "$preflight_rc" \
+            >> "$EVIDENCE/01-bubblewrap-self-test.txt"
+          printf '%s\n' "$bubblewrap_status" > "$EVIDENCE/01-bubblewrap.status"
+          printf '%s\n' "$ready" > "$EVIDENCE/01-bubblewrap-ready.txt"
+          printf 'ready=%s\n' "$ready" >> "$GITHUB_OUTPUT"
+
+      - name: Classify Group 1 overall preflight result
+        run: |
+          set -euo pipefail
+          bubblewrap_status="$(head -n 1 "$EVIDENCE/01-bubblewrap.status")"
+          case "$bubblewrap_status" in
+            PASS)
+              overall_status=PASS
+              ;;
+            BLOCKED)
+              overall_status=BLOCKED
+              ;;
+            *)
+              overall_status=ERROR
+              ;;
+          esac
+          printf '%s\n' "$overall_status" > "$EVIDENCE/01-environment-preflight.status"
+
+      - name: Mark Bubblewrap-dependent groups BLOCKED
+        if: always() && steps.bwrap.outputs.ready != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          for classification in \
+            02-stage3d-focused \
+            03-stage3a-3d \
+            04-backend-full; do
+            printf 'BLOCKED\n' > "$EVIDENCE/$classification.status"
+          done
+
+      - name: Group 2 — Stage 3.D focused tests
+        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest \
+            backend/tests/test_stage3d_e2e_hardening.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/02-stage3d-focused.xml" \
+            2>&1 | tee "$EVIDENCE/02-stage3d-focused.txt"
+          rc=${PIPESTATUS[0]}
+          case "$rc" in
+            0) status=PASS ;;
+            1) status=FAIL ;;
+            *) status=ERROR ;;
+          esac
+          printf '%s\n' "$status" > "$EVIDENCE/02-stage3d-focused.status"
+          printf 'pytest_exit_code=%s\n' "$rc" \
+            >> "$EVIDENCE/02-stage3d-focused.txt"
+
+      - name: Group 3 — Stage 3.A through 3.D consolidated tests
+        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest \
+            backend/tests/test_video_stage3a.py \
+            backend/tests/test_video_stage3a1.py \
+            backend/tests/test_video_stage3b.py \
+            backend/tests/test_video_stage3b_frontend.py \
+            backend/tests/test_video_stage3c.py \
+            backend/tests/test_stage3d_e2e_hardening.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/03-stage3a-3d.xml" \
+            2>&1 | tee "$EVIDENCE/03-stage3a-3d.txt"
+          rc=${PIPESTATUS[0]}
+          case "$rc" in
+            0) status=PASS ;;
+            1) status=FAIL ;;
+            *) status=ERROR ;;
+          esac
+          printf '%s\n' "$status" > "$EVIDENCE/03-stage3a-3d.status"
+          printf 'pytest_exit_code=%s\n' "$rc" \
+            >> "$EVIDENCE/03-stage3a-3d.txt"
+
+      - name: Group 4 — full backend regression suite
+        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest backend/tests \
+            -q --tb=short --continue-on-collection-errors \
+            -p no:cacheprovider \
+            --junitxml="$EVIDENCE/04-backend-full.xml" \
+            2>&1 | tee "$EVIDENCE/04-backend-full.txt"
+          rc=${PIPESTATUS[0]}
+          case "$rc" in
+            0) status=PASS ;;
+            1) status=FAIL ;;
+            *) status=ERROR ;;
+          esac
+          printf '%s\n' "$status" > "$EVIDENCE/04-backend-full.status"
+          printf 'pytest_exit_code=%s\n' "$rc" \
+            >> "$EVIDENCE/04-backend-full.txt"
+
+      - name: Group 5 — C2PA and loopback TSA tests
+        if: !cancelled() && steps.base.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest \
+            backend/tests/test_c2pa_reader.py \
+            backend/tests/test_c2pa_statuses.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/05-c2pa-tsa.xml" \
+            2>&1 | tee "$EVIDENCE/05-c2pa-tsa.txt"
+          rc=${PIPESTATUS[0]}
+          case "$rc" in
+            0) status=PASS ;;
+            1) status=FAIL ;;
+            *) status=ERROR ;;
+          esac
+          printf '%s\n' "$status" > "$EVIDENCE/05-c2pa-tsa.status"
+          printf 'pytest_exit_code=%s\n' "$rc" \
+            >> "$EVIDENCE/05-c2pa-tsa.txt"
+
+      # Subtest of Group 5, not an eighth validation group.
+      - name: Group 5 subtest — focused local RFC 3161 TSA tests
+        if: !cancelled() && steps.base.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest \
+            backend/tests/test_c2pa_reader.py::test_local_rfc3161_timestamp_is_checked_without_a_network_read \
+            backend/tests/test_c2pa_reader.py::test_manifest_and_timestamp_bundles_stay_separate \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/05-tsa-focused.xml" \
+            2>&1 | tee "$EVIDENCE/05-tsa-focused.txt"
+          rc=${PIPESTATUS[0]}
+          case "$rc" in
+            0) status=PASS ;;
+            1) status=FAIL ;;
+            *) status=ERROR ;;
+          esac
+          printf '%s\n' "$status" > "$EVIDENCE/05-tsa-focused.status"
+          printf 'pytest_exit_code=%s\n' "$rc" \
+            >> "$EVIDENCE/05-tsa-focused.txt"
+
+      - name: Group 6 — provider fixture regressions
+        if: !cancelled() && steps.base.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          "$PY" -m pytest backend/tests/test_provider_fixtures.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/06-provider-normal.xml" \
+            2>&1 | tee "$EVIDENCE/06-provider-normal.txt"
+          normal_rc=${PIPESTATUS[0]}
+          "$PY" -m pytest \
+            backend/tests/test_provider_fixtures.py::test_parallel_fixture_returns_deterministic_search_and_extract_results \
+            backend/tests/test_provider_fixtures.py::test_openai_fixture_returns_deterministic_claim_and_assessment_payloads \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/06-provider-reversed.xml" \
+            2>&1 | tee "$EVIDENCE/06-provider-reversed.txt"
+          reversed_rc=${PIPESTATUS[0]}
+          "$PY" -m pytest \
+            backend/tests/test_provider_fixtures.py::test_openai_fixture_returns_deterministic_claim_and_assessment_payloads \
+            -q --tb=short -p no:cacheprovider \
+            2>&1 | tee "$EVIDENCE/06-provider-openai-only.txt"
+          openai_rc=${PIPESTATUS[0]}
+          "$PY" -m pytest \
+            backend/tests/test_provider_fixtures.py::test_parallel_fixture_returns_deterministic_search_and_extract_results \
+            -q --tb=short -p no:cacheprovider \
+            2>&1 | tee "$EVIDENCE/06-provider-parallel-only.txt"
+          parallel_rc=${PIPESTATUS[0]}
+          if [ "$normal_rc" -eq 0 ] && [ "$reversed_rc" -eq 0 ] && \
+             [ "$openai_rc" -eq 0 ] && [ "$parallel_rc" -eq 0 ]; then
+            status=PASS
+          elif [ "$normal_rc" -le 1 ] && [ "$reversed_rc" -le 1 ] && \
+               [ "$openai_rc" -le 1 ] && [ "$parallel_rc" -le 1 ]; then
+            status=FAIL
+          else
+            status=ERROR
+          fi
+          printf '%s\n' "$status" > "$EVIDENCE/06-provider-fixtures.status"
+          printf 'normal_rc=%s reversed_rc=%s openai_rc=%s parallel_rc=%s\n' \
+            "$normal_rc" "$reversed_rc" "$openai_rc" "$parallel_rc" \
+            >> "$EVIDENCE/06-provider-normal.txt"
+
+      - name: Group 7 — frontend JavaScript and contract regressions
+        if: !cancelled() && steps.base.outputs.ready == 'true'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          set +e
+          node --check frontend/engine.js \
+            2>&1 | tee "$EVIDENCE/07-frontend-syntax.txt"
+          syntax_rc=${PIPESTATUS[0]}
+          node --check frontend/vendor/exifr-7.1.3.umd.js \
+            2>&1 | tee -a "$EVIDENCE/07-frontend-syntax.txt"
+          vendor_syntax_rc=${PIPESTATUS[0]}
+          "$PY" -m pytest backend/tests/test_video_stage3b_frontend.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/07-stage3b-frontend.xml" \
+            2>&1 | tee "$EVIDENCE/07-stage3b-frontend.txt"
+          stage3b_rc=${PIPESTATUS[0]}
+          "$PY" -m pytest backend/tests/test_pilot_readiness_ui.py \
+            -q --tb=short -p no:cacheprovider \
+            --junitxml="$EVIDENCE/07-pilot-readiness-ui.xml" \
+            2>&1 | tee "$EVIDENCE/07-pilot-readiness-ui.txt"
+          pilot_rc=${PIPESTATUS[0]}
+          if [ "$syntax_rc" -eq 0 ] && [ "$vendor_syntax_rc" -eq 0 ] && \
+             [ "$stage3b_rc" -eq 0 ] && [ "$pilot_rc" -eq 0 ]; then
+            status=PASS
+          elif [ "$syntax_rc" -le 1 ] && [ "$vendor_syntax_rc" -le 1 ] && \
+               [ "$stage3b_rc" -le 1 ] && [ "$pilot_rc" -le 1 ]; then
+            status=FAIL
+          else
+            status=ERROR
+          fi
+          printf '%s\n' "$status" > "$EVIDENCE/07-frontend-contract.status"
+          printf 'syntax_rc=%s vendor_syntax_rc=%s stage3b_rc=%s pilot_rc=%s\n' \
+            "$syntax_rc" "$vendor_syntax_rc" "$stage3b_rc" "$pilot_rc" \
+            >> "$EVIDENCE/07-frontend-syntax.txt"
+
+      - name: Aggregate validation classifications
+        if: always()
+        run: |
+          set +e
+          evidence="${EVIDENCE:-$RUNNER_TEMP/evidence}"
+          mkdir -p "$evidence"
+          summary="$evidence/00-workflow-summary.txt"
+          failed=0
+          read_status() {
+            if [ -f "$evidence/$1.status" ]; then
+              head -n 1 "$evidence/$1.status"
+            else
+              printf MISSING
+            fi
+          }
+          {
+            printf '# Stage 3.D Linux validation summary\n\n'
+            printf '| Preflight detail | Status |\n'
+            printf '|---|---|\n'
+            for detail in 01-environment-base 01-bubblewrap; do
+              detail_status="$(read_status "$detail")"
+              if [ "$detail_status" != PASS ]; then
+                failed=1
+              fi
+              printf '| %s | %s |\n' "$detail" "$detail_status"
+            done
+            printf '\n| Group (or Group 5 subtest) | Classification |\n'
+            printf '|---|---|\n'
+            for classification in \
+              01-environment-preflight \
+              02-stage3d-focused \
+              03-stage3a-3d \
+              04-backend-full \
+              05-c2pa-tsa \
+              05-tsa-focused \
+              06-provider-fixtures \
+              07-frontend-contract; do
+              classification_status="$(read_status "$classification")"
+              if [ "$classification_status" != PASS ]; then
+                failed=1
+              fi
+              printf '| %s | %s |\n' "$classification" "$classification_status"
+            done
+          } > "$summary"
+          cat "$summary"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+      # Pinned commit for actions/upload-artifact v7.0.2.
+      # Official release verified through GitHub Releases and refs/tags APIs on
+      # 2026-12-01: https://github.com/actions/upload-artifact/releases/tag/v7.0.2
+      # Only generated text logs and JUnit XML are eligible. No source archive,
+      # database, ledger, .env, media, certificate, key, or credential path is
+      # included. runner.temp is valid in jobs.<job_id>.steps.with.
+      - name: Upload approved text and JUnit evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-preflight-validation-evidence
+          path: |
+            ${{ runner.temp }}/evidence/*.txt
+            ${{ runner.temp }}/evidence/*.xml
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 9
