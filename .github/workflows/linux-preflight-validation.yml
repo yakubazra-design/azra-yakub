@@ -190,18 +190,41 @@ jobs:
           printf 'provider_credentials=empty\n' \
             > "$EVIDENCE/01-provider-credentials.txt"
 
-      - name: Install only Ubuntu validation prerequisites
+      # Essential prerequisites stay fatal: Groups 5-7 cannot run without them.
+      - name: Install required Ubuntu validation prerequisites
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bubblewrap \
             ffmpeg \
             openssl
-          test -x /usr/bin/bwrap
           test -x /usr/bin/ffmpeg
           test -x /usr/bin/ffprobe
           openssl version -a > "$EVIDENCE/01-openssl-version.txt"
+          printf 'ffmpeg=present\nffprobe=present\nopenssl=present\n' \
+            > "$EVIDENCE/01-required-prerequisites.txt"
+
+      # Bubblewrap is an optional isolation capability, not a base prerequisite.
+      # A failed install records evidence and returns success so the probe step can
+      # classify Groups 2-4 BLOCKED while Groups 5-7 remain eligible. The step only
+      # fails if the evidence itself cannot be written.
+      - name: Install Bubblewrap as an optional isolation capability
+        run: |
+          set -euo pipefail
+          install_rc=0
+          sudo apt-get install -y --no-install-recommends bubblewrap || install_rc=$?
+          binary_state=absent
+          if [ -x /usr/bin/bwrap ]; then
+            binary_state=present
+          fi
+          install_outcome=succeeded
+          if [ "$install_rc" -ne 0 ]; then
+            install_outcome=failed
+          fi
+          printf 'bubblewrap_install_rc=%s\nbubblewrap_install_outcome=%s\nbubblewrap_binary=%s\n' \
+            "$install_rc" "$install_outcome" "$binary_state" \
+            > "$EVIDENCE/01-bubblewrap-install.txt"
+          test -s "$EVIDENCE/01-bubblewrap-install.txt"
 
       # Pinned commit for actions/setup-python v7.1.0.
       # Official release verified through GitHub Releases and refs/tags APIs on
@@ -241,14 +264,22 @@ jobs:
             command -v openssl
             command -v ffmpeg
             command -v ffprobe
-            command -v bwrap
+            if bwrap_path="$(command -v bwrap)"; then
+              printf 'bwrap_path=%s\n' "$bwrap_path"
+            else
+              printf 'bwrap_path=absent\n'
+            fi
             python3 --version
             node --version
             npm --version
             openssl version -a
             /usr/bin/ffmpeg -version
             /usr/bin/ffprobe -version
-            /usr/bin/bwrap --version
+            if [ -x /usr/bin/bwrap ]; then
+              /usr/bin/bwrap --version
+            else
+              printf 'bwrap_version=unavailable\n'
+            fi
             "$PY" -m pip --version
             "$PY" -m pip check
           } > "$EVIDENCE/01-environment.txt" 2>&1
@@ -319,47 +350,150 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$EVIDENCE"
+          capability="$EVIDENCE/01-bubblewrap-capability.txt"
+          self_test="$EVIDENCE/01-bubblewrap-self-test.txt"
+          binary_state=absent
+          if [ -x /usr/bin/bwrap ]; then
+            binary_state=present
+          fi
+          apparmor_policy=unavailable
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            apparmor_policy="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          fi
+          userns_clone=unavailable
+          if [ -r /proc/sys/kernel/unprivileged_userns_clone ]; then
+            userns_clone="$(cat /proc/sys/kernel/unprivileged_userns_clone)"
+          fi
+          max_user_ns=unavailable
+          if [ -r /proc/sys/user/max_user_namespaces ]; then
+            max_user_ns="$(cat /proc/sys/user/max_user_namespaces)"
+          fi
+          spawn_rc=127
+          spawn_output="bubblewrap_binary_absent"
+          if [ "$binary_state" = present ]; then
+            set +e
+            spawn_output="$(/usr/bin/bwrap --ro-bind / / --dev /dev \
+              --unshare-all --unshare-user /bin/true 2>&1)"
+            spawn_rc=$?
+            set -e
+          fi
+          spawn_state=userns_spawn_unclassified
+          if [ "$binary_state" = absent ]; then
+            spawn_state=bubblewrap_binary_absent
+          elif [ "$spawn_rc" -eq 0 ]; then
+            spawn_state=userns_spawn_succeeded
+          elif [ "$apparmor_policy" = 1 ] || [ "$userns_clone" = 0 ] || \
+               [ "$max_user_ns" = 0 ]; then
+            spawn_state=userns_denied_by_host_policy
+          elif printf '%s\n' "$spawn_output" | grep -Eiq \
+               'operation not permitted|permission denied|user namespace|unprivileged_userns|apparmor|seccomp'; then
+            spawn_state=userns_denied_by_host_policy
+          fi
+          {
+            printf 'bubblewrap_binary=%s\n' "$binary_state"
+            printf 'bubblewrap_spawn_rc=%s\n' "$spawn_rc"
+            printf 'bubblewrap_spawn_state=%s\n' "$spawn_state"
+            printf 'apparmor_restrict_unprivileged_userns=%s\n' "$apparmor_policy"
+            printf 'unprivileged_userns_clone=%s\n' "$userns_clone"
+            printf 'max_user_namespaces=%s\n' "$max_user_ns"
+            printf 'bubblewrap_spawn_output=%s\n' \
+              "$(printf '%s' "$spawn_output" | tr '\n' '|' | cut -c1-400)"
+          } > "$capability"
           cat > "$RUNNER_TEMP/bwrap-preflight.py" <<'PY'
           import traceback
 
           try:
               from app.video_probe import (
+                  VideoProbeError,
                   ensure_boot_self_test,
                   reset_boot_self_test_for_tests,
               )
-              reset_boot_self_test_for_tests()
-              ready, detail = ensure_boot_self_test()
           except Exception:
               traceback.print_exc()
+              print("bubblewrap_block_class=module_import_error")
+              raise SystemExit(1)
+
+          try:
+              reset_boot_self_test_for_tests()
+              ready, detail = ensure_boot_self_test()
+          except VideoProbeError as exc:
+              traceback.print_exc()
+              print(f"bubblewrap_error_code={exc.code}")
+              if exc.code == "video_isolation_insufficient":
+                  print("bubblewrap_block_class=isolation_unavailable_in_environment")
+                  raise SystemExit(3)
+              print("bubblewrap_block_class=application_error")
+              raise SystemExit(1)
+          except Exception:
+              traceback.print_exc()
+              print("bubblewrap_block_class=unexpected_error")
               raise SystemExit(1)
 
           print(f"bubblewrap_ready: {bool(ready)}")
           print(f"bubblewrap_detail: {detail}")
-          raise SystemExit(0 if ready else 3)
+          if ready:
+              print("bubblewrap_block_class=none")
+              raise SystemExit(0)
+          if detail == "video_isolation_insufficient":
+              print("bubblewrap_error_code=video_isolation_insufficient")
+              print("bubblewrap_block_class=isolation_unavailable_in_environment")
+              raise SystemExit(3)
+          print(f"bubblewrap_error_code={detail}")
+          print("bubblewrap_block_class=application_error")
+          raise SystemExit(1)
           PY
           set +e
           "$PY" "$RUNNER_TEMP/bwrap-preflight.py" \
-            2>&1 | tee "$EVIDENCE/01-bubblewrap-self-test.txt"
+            2>&1 | tee "$self_test"
           preflight_rc=${PIPESTATUS[0]}
           set -e
+          # Classification comes from the application wrapper alone. The host capability
+          # probe above is diagnostic evidence and must never convert an application
+          # error into BLOCKED, and exit code 3 is only honoured when the wrapper
+          # explicitly labelled the condition as unavailable isolation.
+          wrapper_block_class=absent
+          if [ -s "$self_test" ]; then
+            if wrapper_line="$(grep -m1 '^bubblewrap_block_class=' "$self_test")"; then
+              wrapper_block_class="${wrapper_line#bubblewrap_block_class=}"
+            fi
+          fi
+          isolation_marker=false
+          if [ "$wrapper_block_class" = isolation_unavailable_in_environment ]; then
+            isolation_marker=true
+          fi
           case "$preflight_rc" in
             0)
               ready=true
               bubblewrap_status=PASS
+              block_reason=none
               ;;
             3)
               ready=false
-              bubblewrap_status=BLOCKED
+              if [ "$isolation_marker" = true ]; then
+                bubblewrap_status=BLOCKED
+                block_reason="wrapper_isolation_insufficient_spawn_${spawn_state}"
+              else
+                bubblewrap_status=ERROR
+                block_reason="wrapper_rc3_without_isolation_marker_class_${wrapper_block_class}"
+              fi
               ;;
             *)
               ready=false
               bubblewrap_status=ERROR
+              block_reason="wrapper_error_rc_${preflight_rc}_class_${wrapper_block_class}_spawn_${spawn_state}"
               ;;
           esac
           printf 'bubblewrap_preflight_rc=%s\n' "$preflight_rc" \
-            >> "$EVIDENCE/01-bubblewrap-self-test.txt"
+            >> "$self_test"
           printf '%s\n' "$bubblewrap_status" > "$EVIDENCE/01-bubblewrap.status"
           printf '%s\n' "$ready" > "$EVIDENCE/01-bubblewrap-ready.txt"
+          {
+            printf 'bubblewrap_wrapper_block_class=%s\n' "$wrapper_block_class"
+            printf 'bubblewrap_isolation_marker=%s\n' "$isolation_marker"
+            printf 'bubblewrap_classification_source=application_wrapper_only\n'
+            printf 'bubblewrap_status=%s\n' "$bubblewrap_status"
+            printf 'bubblewrap_block_reason=%s\n' "$block_reason"
+          } >> "$capability"
           printf 'ready=%s\n' "$ready" >> "$GITHUB_OUTPUT"
 
       - name: Classify Group 1 overall preflight result
@@ -392,7 +526,7 @@ jobs:
           done
 
       - name: Group 2 — Stage 3.D focused tests
-        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -412,7 +546,7 @@ jobs:
             >> "$EVIDENCE/02-stage3d-focused.txt"
 
       - name: Group 3 — Stage 3.A through 3.D consolidated tests
-        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -437,7 +571,7 @@ jobs:
             >> "$EVIDENCE/03-stage3a-3d.txt"
 
       - name: Group 4 — full backend regression suite
-        if: !cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true' && steps.bwrap.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -457,7 +591,7 @@ jobs:
             >> "$EVIDENCE/04-backend-full.txt"
 
       - name: Group 5 — C2PA and loopback TSA tests
-        if: !cancelled() && steps.base.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -479,7 +613,7 @@ jobs:
 
       # Subtest of Group 5, not an eighth validation group.
       - name: Group 5 subtest — focused local RFC 3161 TSA tests
-        if: !cancelled() && steps.base.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -500,7 +634,7 @@ jobs:
             >> "$EVIDENCE/05-tsa-focused.txt"
 
       - name: Group 6 — provider fixture regressions
-        if: !cancelled() && steps.base.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -541,7 +675,7 @@ jobs:
             >> "$EVIDENCE/06-provider-normal.txt"
 
       - name: Group 7 — frontend JavaScript and contract regressions
-        if: !cancelled() && steps.base.outputs.ready == 'true'
+        if: "!cancelled() && steps.base.outputs.ready == 'true'"
         working-directory: ${{ env.SOURCE }}
         run: |
           set +e
@@ -633,7 +767,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux-preflight-validation-evidence
+          name: linux-preflight-validation-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/evidence/*.txt
             ${{ runner.temp }}/evidence/*.xml
